@@ -1,8 +1,9 @@
 import json
-import sys
 import threading
-import numpy as np
+import time
+import uuid
 import paho.mqtt.client as mqtt
+import torch
 import torch.nn as nn
 import torch.optim as optim
 from torchvision import datasets, transforms
@@ -10,71 +11,102 @@ from river import metrics, drift
 from deep_river import classification
 from common import LeNet5, encode_weights, decode_weights, dirichlet_partition
 
-# Pass client index via CLI: python fl_client.py 0  (use 0, 1, 2 for the 3 Pis)
-CLIENT_INDEX = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-CLIENT_ID = f"rpi_{CLIENT_INDEX + 1}"
-BROKER = "192.168.1.50"   # <-- Replace with your Windows PC's IPv4 address
+BROKER = "localhost"  # Match fl_server.py
 PORT = 1883
+TOPIC_PREFIX = "vipul_fl_lenet_9821"
 
-ALPHA = 0.5               # Dirichlet non-IID concentration parameter
-NUM_ROUNDS = 10           # Simulated hourly rounds
-SAMPLES_PER_ROUND = 20    # Online samples seen per round (mimics hourly stream)
+ALPHA = 0.5
+NUM_ROUNDS = 10
+SAMPLES_PER_ROUND = 20
 
-# 1. Load MNIST & deterministically select this Pi's Dirichlet shard
-transform = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.1307,), (0.3081,))])
-mnist_train = datasets.MNIST(root="./data", train=True, download=True, transform=transform)
-all_labels = np.array(mnist_train.targets)
-client_indices = dirichlet_partition(all_labels, num_clients=3, alpha=ALPHA, seed=42)[CLIENT_INDEX]
-print(f"[{CLIENT_ID}] Assigned {len(client_indices)} MNIST samples (Dirichlet alpha={ALPHA})")
+# Temporary unique ID used only for server registration
+TEMP_ID = f"pending_{uuid.uuid4().hex[:8]}"
+CLIENT_ID = None
+CLIENT_INDEX = None
 
-# 2. Wrap PyTorch LeNet-5 in deep-river Classifier
+registered_event = threading.Event()
+global_ready = threading.Event()
+current_round = 0
+
+# Wrap PyTorch LeNet-5 in deep-river Classifier
 model = classification.Classifier(
     module=LeNet5(n_classes=10),
     loss_fn=nn.CrossEntropyLoss(),
     optimizer_fn=optim.SGD,
     lr=0.01,
-    device="cpu"
+    device="cpu",
 )
 acc_metric = metrics.Accuracy()
 adwin = drift.ADWIN(delta=0.002)
-
-# 3. MQTT sync state
-current_round = 0
-global_ready = threading.Event()
+ce_loss_fn = nn.CrossEntropyLoss()
 
 
 def on_connect(client, userdata, flags, reason_code, properties=None):
-    print(f"[{CLIENT_ID}] Connected to Mosquitto at {BROKER} (rc={reason_code})")
-    client.subscribe("fl/global/weights", qos=1)
+    print(f"[{TEMP_ID}] Connected to {BROKER} (rc={reason_code})")
+    client.subscribe(f"{TOPIC_PREFIX}/register/response/{TEMP_ID}", qos=1)
+    client.subscribe(f"{TOPIC_PREFIX}/global/weights", qos=1)
+    client.publish(f"{TOPIC_PREFIX}/register/request", json.dumps({"temp_id": TEMP_ID}), qos=1)
 
 
 def on_message(client, userdata, msg):
-    global current_round
+    global CLIENT_ID, CLIENT_INDEX, current_round
     payload = json.loads(msg.payload.decode("utf-8"))
-    if payload["round_id"] > current_round:
-        model.module.load_state_dict(decode_weights(payload["weights"]))
-        current_round = payload["round_id"]
-        print(f"[{CLIENT_ID}] Synced Global Model for Round {current_round}")
-        global_ready.set()
+
+    if msg.topic == f"{TOPIC_PREFIX}/register/response/{TEMP_ID}":
+        CLIENT_ID = payload["client_id"]
+        CLIENT_INDEX = payload["client_index"]
+        print(f"[{CLIENT_ID}] Assigned by server (shard index {CLIENT_INDEX})")
+        registered_event.set()
+        return
+
+    if msg.topic == f"{TOPIC_PREFIX}/global/weights":
+        if payload["round_id"] > current_round:
+            model.module.load_state_dict(decode_weights(payload["weights"]))
+            current_round = payload["round_id"]
+            print(
+                f"[{CLIENT_ID}] Synced Global Model Round {current_round} "
+                f"(Global Acc: {payload['global_acc']:.4f}, Global Loss: {payload['global_loss']:.4f})"
+            )
+            global_ready.set()
 
 
-client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=CLIENT_ID)
+client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=TEMP_ID)
 client.on_connect = on_connect
 client.on_message = on_message
 client.connect(BROKER, PORT, 60)
 client.loop_start()
 
-# 4. Run sequential online learning rounds
+print(f"[{TEMP_ID}] Waiting for server to assign client ID...")
+if not registered_event.wait(timeout=30.0):
+    raise TimeoutError("Could not register with FL server. Is fl_server.py running?")
+
+# Load MNIST & deterministically select this client's Dirichlet shard
+transform = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.1307,), (0.3081,))])
+mnist_train = datasets.MNIST(root="./data", train=True, download=True, transform=transform)
+all_labels = mnist_train.targets.numpy()
+client_indices = dirichlet_partition(all_labels, num_clients=3, alpha=ALPHA, seed=42)[CLIENT_INDEX]
+print(f"[{CLIENT_ID}] Assigned {len(client_indices)} MNIST samples (Dirichlet alpha={ALPHA})")
+
+# Run sequential online learning rounds
 cursor = 0
 for r in range(1, NUM_ROUNDS + 1):
     drift_flag = False
-    for _ in range(SAMPLES_PER_ROUND):
+    round_loss_sum = 0.0
+
+    for s in range(1, SAMPLES_PER_ROUND + 1):
         idx = client_indices[cursor % len(client_indices)]
         cursor += 1
         img_tensor, label = mnist_train[idx]
         flat = img_tensor.view(-1).numpy()
         x = {f"p{i}": float(flat[i]) for i in range(784)}
         y = int(label)
+
+        # Compute exact Cross-Entropy loss before the update step
+        with torch.no_grad():
+            x_t = torch.tensor(flat, dtype=torch.float32).unsqueeze(0)
+            y_t = torch.tensor([y], dtype=torch.long)
+            sample_loss = ce_loss_fn(model.module(x_t), y_t).item()
+            round_loss_sum += sample_loss
 
         y_pred = model.predict_one(x)
         is_error = 0 if y_pred == y else 1
@@ -85,20 +117,32 @@ for r in range(1, NUM_ROUNDS + 1):
 
         model.learn_one(x, y)
 
+        if s % 5 == 0 or s == SAMPLES_PER_ROUND:
+            print(
+                f"  [{CLIENT_ID}] Round {r} | Sample {s}/{SAMPLES_PER_ROUND} "
+                f"| Sample Loss: {sample_loss:.4f} | Running Acc: {acc_metric.get():.4f}"
+            )
+
+    avg_round_loss = round_loss_sum / SAMPLES_PER_ROUND
     update_msg = {
         "client_id": CLIENT_ID,
         "round_id": r,
         "num_samples": SAMPLES_PER_ROUND,
         "acc": round(acc_metric.get(), 4),
+        "loss": round(avg_round_loss, 4),
         "drift": drift_flag,
-        "weights": encode_weights(model.module.state_dict())
+        "weights": encode_weights(model.module.state_dict()),
     }
-    client.publish(f"fl/client/{CLIENT_ID}/update", json.dumps(update_msg), qos=1)
-    print(f"[{CLIENT_ID}] Round {r}/{NUM_ROUNDS} | Acc: {acc_metric.get():.4f} | Drift: {drift_flag}")
+    client.publish(f"{TOPIC_PREFIX}/client/{CLIENT_ID}/update", json.dumps(update_msg), qos=1)
+    print(
+        f"[{CLIENT_ID}] Round {r}/{NUM_ROUNDS} DONE "
+        f"| Acc: {acc_metric.get():.4f} | Avg Loss: {avg_round_loss:.4f} | Drift: {drift_flag}"
+    )
 
     global_ready.clear()
     if not global_ready.wait(timeout=60.0):
         print(f"[{CLIENT_ID}] Timeout waiting for global model; proceeding.")
 
+time.sleep(1)
 client.loop_stop()
 client.disconnect()
