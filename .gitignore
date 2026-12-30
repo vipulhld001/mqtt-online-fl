@@ -1,0 +1,14 @@
+# Datasets & model checkpoints
+data/
+*.pt
+*.pth
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment & OS files
+.env
+.DS_Store
