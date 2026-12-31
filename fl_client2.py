@@ -19,7 +19,8 @@ TOPIC_PREFIX = "vipul_fl_lenet_9821"
 
 ALPHA = 1.0                   # Lower to 0.1 / 0.5 later for stronger non-IID skew
 SAMPLES_PER_ROUND = 100       # Online samples per round
-LR = 0.005
+LR = 0.01                     # Slightly higher LR with momentum avoids flat Tanh start
+MOMENTUM = 0.9
 INJECT_DRIFT_AT_ROUND = None  # Must match fl_server.py (set to 6 to test ADWIN drift)
 
 # Optional profile name lets multiple CMD windows on the same PC keep separate persistent IDs
@@ -41,7 +42,7 @@ current_round = 0
 training_done = False
 
 model = LeNet5(n_classes=10)
-optimizer = optim.SGD(model.parameters(), lr=LR)
+optimizer = optim.SGD(model.parameters(), lr=LR, momentum=MOMENTUM)
 criterion = nn.CrossEntropyLoss()
 
 acc_metric = metrics.Accuracy()
@@ -57,33 +58,46 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
 
 def on_message(client, userdata, msg):
     global CLIENT_ID, CLIENT_INDEX, current_round, training_done, optimizer
-    payload = json.loads(msg.payload.decode("utf-8"))
+    try:
+        raw_text = msg.payload.decode("utf-8")
+        if not raw_text:
+            return
+        payload = json.loads(raw_text)
 
-    if msg.topic == f"{TOPIC_PREFIX}/register/response/{PERSIST_ID}":
-        CLIENT_ID = payload["client_id"]
-        CLIENT_INDEX = payload["client_index"]
-        current_round = payload.get("latest_round", 0)
-        training_done = payload.get("done", False)
-        print(
-            f"[{CLIENT_ID}] Recognized by server "
-            f"(shard {CLIENT_INDEX}, starting after round {current_round}, done={training_done})",
-            flush=True,
-        )
-        registered_event.set()
-        return
-
-    if msg.topic == f"{TOPIC_PREFIX}/global/weights":
-        if payload["round_id"] > current_round:
-            model.load_state_dict(decode_weights(payload["weights"]))
-            optimizer = optim.SGD(model.parameters(), lr=LR)
-            current_round = payload["round_id"]
+        if msg.topic == f"{TOPIC_PREFIX}/register/response/{PERSIST_ID}":
+            CLIENT_ID = payload["client_id"]
+            CLIENT_INDEX = payload["client_index"]
+            current_round = payload.get("latest_round", 0)
             training_done = payload.get("done", False)
+            if payload.get("weights"):
+                model.load_state_dict(decode_weights(payload["weights"]))
+                optimizer = optim.SGD(model.parameters(), lr=LR, momentum=MOMENTUM)
+                print(f"[{CLIENT_ID}] Loaded Global Model Round {current_round} on startup.", flush=True)
             print(
-                f"[{CLIENT_ID}] Synced Global Model Round {current_round} "
-                f"(Global Acc: {payload['global_acc']:.4f}, Global Loss: {payload['global_loss']:.4f}, Done: {training_done})",
+                f"[{CLIENT_ID}] Recognized by server "
+                f"(shard {CLIENT_INDEX}, starting after round {current_round}, done={training_done})",
                 flush=True,
             )
-            global_ready.set()
+            registered_event.set()
+            return
+
+        if msg.topic == f"{TOPIC_PREFIX}/global/weights":
+            if CLIENT_ID is None:
+                return
+            if payload["round_id"] > current_round:
+                model.load_state_dict(decode_weights(payload["weights"]))
+                optimizer = optim.SGD(model.parameters(), lr=LR, momentum=MOMENTUM)
+                current_round = payload["round_id"]
+                training_done = payload.get("done", False)
+                print(
+                    f"[{CLIENT_ID}] Synced Global Model Round {current_round} "
+                    f"(Global Acc: {payload['global_acc']:.4f}, Global Loss: {payload['global_loss']:.4f}, Done: {training_done})",
+                    flush=True,
+                )
+                global_ready.set()
+
+    except Exception as e:
+        print(f"[{CLIENT_ID or PERSIST_ID} ERROR] Failed handling message on {msg.topic}: {e}", flush=True)
 
 
 client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=PERSIST_ID)
@@ -184,7 +198,7 @@ while not training_done:
     if not global_ready.wait(timeout=60.0):
         print(f"[{CLIENT_ID}] Timeout waiting for global model; proceeding.", flush=True)
 
-print(f"[{CLIENT_ID}] Server signaled training complete at Round {current_round}. Exiting cleanly.", flush=True)
+print(f"[{CLIENT_ID}] Session complete at Round {current_round}. Exiting cleanly.", flush=True)
 time.sleep(1)
 client.loop_stop()
 client.disconnect()
