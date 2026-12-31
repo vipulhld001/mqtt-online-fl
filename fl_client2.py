@@ -18,7 +18,6 @@ PORT = 1883
 TOPIC_PREFIX = "vipul_fl_lenet_9821"
 
 ALPHA = 1.0                   # Lower to 0.1 / 0.5 later for stronger non-IID skew
-NUM_ROUNDS = 10
 SAMPLES_PER_ROUND = 100       # Online samples per round
 LR = 0.005
 INJECT_DRIFT_AT_ROUND = None  # Must match fl_server.py (set to 6 to test ADWIN drift)
@@ -39,6 +38,7 @@ CLIENT_INDEX = None
 registered_event = threading.Event()
 global_ready = threading.Event()
 current_round = 0
+training_done = False
 
 model = LeNet5(n_classes=10)
 optimizer = optim.SGD(model.parameters(), lr=LR)
@@ -49,21 +49,26 @@ adwin = drift.ADWIN(delta=0.002)
 
 
 def on_connect(client, userdata, flags, reason_code, properties=None):
-    print(f"[{PERSIST_ID}] Connected to {BROKER} (rc={reason_code})")
+    print(f"[{PERSIST_ID}] Connected to {BROKER} (rc={reason_code})", flush=True)
     client.subscribe(f"{TOPIC_PREFIX}/register/response/{PERSIST_ID}", qos=1)
     client.subscribe(f"{TOPIC_PREFIX}/global/weights", qos=1)
     client.publish(f"{TOPIC_PREFIX}/register/request", json.dumps({"persistent_id": PERSIST_ID}), qos=1)
 
 
 def on_message(client, userdata, msg):
-    global CLIENT_ID, CLIENT_INDEX, current_round, optimizer
+    global CLIENT_ID, CLIENT_INDEX, current_round, training_done, optimizer
     payload = json.loads(msg.payload.decode("utf-8"))
 
     if msg.topic == f"{TOPIC_PREFIX}/register/response/{PERSIST_ID}":
         CLIENT_ID = payload["client_id"]
         CLIENT_INDEX = payload["client_index"]
         current_round = payload.get("latest_round", 0)
-        print(f"[{CLIENT_ID}] Recognized by server (shard {CLIENT_INDEX}, starting after round {current_round})")
+        training_done = payload.get("done", False)
+        print(
+            f"[{CLIENT_ID}] Recognized by server "
+            f"(shard {CLIENT_INDEX}, starting after round {current_round}, done={training_done})",
+            flush=True,
+        )
         registered_event.set()
         return
 
@@ -72,9 +77,11 @@ def on_message(client, userdata, msg):
             model.load_state_dict(decode_weights(payload["weights"]))
             optimizer = optim.SGD(model.parameters(), lr=LR)
             current_round = payload["round_id"]
+            training_done = payload.get("done", False)
             print(
                 f"[{CLIENT_ID}] Synced Global Model Round {current_round} "
-                f"(Global Acc: {payload['global_acc']:.4f}, Global Loss: {payload['global_loss']:.4f})"
+                f"(Global Acc: {payload['global_acc']:.4f}, Global Loss: {payload['global_loss']:.4f}, Done: {training_done})",
+                flush=True,
             )
             global_ready.set()
 
@@ -85,7 +92,7 @@ client.on_message = on_message
 client.connect(BROKER, PORT, 60)
 client.loop_start()
 
-print(f"[{PERSIST_ID}] Waiting for server recognition...")
+print(f"[{PERSIST_ID}] Waiting for server recognition...", flush=True)
 if not registered_event.wait(timeout=30.0):
     client.loop_stop()
     client.disconnect()
@@ -102,7 +109,8 @@ all_labels = mnist_train.targets.numpy()
 client_indices = dirichlet_partition(all_labels, num_clients=3, alpha=ALPHA, seed=42)[CLIENT_INDEX]
 
 cursor = 0
-for r in range(current_round + 1, current_round + NUM_ROUNDS + 1):
+while not training_done:
+    r = current_round + 1
     drift_flag = False
     round_loss_sum = 0.0
     t_start = time.perf_counter()
@@ -131,7 +139,7 @@ for r in range(current_round + 1, current_round + NUM_ROUNDS + 1):
         adwin.update(is_error)
         if adwin.drift_detected:
             drift_flag = True
-            print(f"  [!] [{CLIENT_ID}] ADWIN DRIFT DETECTED at Round {r}, Sample {s}!")
+            print(f"  [!] [{CLIENT_ID}] ADWIN DRIFT DETECTED at Round {r}, Sample {s}!", flush=True)
 
         # 3. Online Update (single-sample step, batch_size=1)
         model.train()
@@ -143,7 +151,8 @@ for r in range(current_round + 1, current_round + NUM_ROUNDS + 1):
         if s % 25 == 0 or s == SAMPLES_PER_ROUND:
             print(
                 f"  [{CLIENT_ID}] Round {r} | Sample {s}/{SAMPLES_PER_ROUND} "
-                f"| Loss: {sample_loss:.4f} | Prequential Acc: {acc_metric.get():.4f}"
+                f"| Loss: {sample_loss:.4f} | Prequential Acc: {acc_metric.get():.4f}",
+                flush=True,
             )
 
     client_time_sec = time.perf_counter() - t_start
@@ -167,13 +176,15 @@ for r in range(current_round + 1, current_round + NUM_ROUNDS + 1):
     client.publish(f"{TOPIC_PREFIX}/client/{CLIENT_ID}/update", json.dumps(update_msg), qos=1)
     print(
         f"[{CLIENT_ID}] Round {r} DONE | Acc: {acc_metric.get():.4f} "
-        f"| Avg Loss: {avg_round_loss:.4f} | Time: {client_time_sec:.3f}s | Drift: {drift_flag}"
+        f"| Avg Loss: {avg_round_loss:.4f} | Time: {client_time_sec:.3f}s | Drift: {drift_flag}",
+        flush=True,
     )
 
     global_ready.clear()
     if not global_ready.wait(timeout=60.0):
-        print(f"[{CLIENT_ID}] Timeout waiting for global model; proceeding.")
+        print(f"[{CLIENT_ID}] Timeout waiting for global model; proceeding.", flush=True)
 
+print(f"[{CLIENT_ID}] Server signaled training complete at Round {current_round}. Exiting cleanly.", flush=True)
 time.sleep(1)
 client.loop_stop()
 client.disconnect()
